@@ -199,11 +199,7 @@ impl Summary {
     /// The process exit status: 0 when nothing was printed, 1 when anything
     /// was. Errors are the caller's, and exit 2.
     pub fn exit_code(&self) -> u8 {
-        if self.drifted() == 0 {
-            0
-        } else {
-            1
-        }
+        u8::from(self.drifted() > 0)
     }
 }
 
@@ -404,6 +400,24 @@ mod tests {
         );
     }
 
+    /// The record compared against is the header, not the SET/UNSET lines:
+    /// a file whose header lacks an option its lists still name reports that
+    /// option as new, which is exactly the shape a hand-edited header takes.
+    #[test]
+    fn the_header_is_the_record_not_the_states() {
+        let edited = OptionsFile::parse(
+            "_FILE_COMPLETE_OPTIONS_LIST=DOCS\nOPTIONS_FILE_SET+=DOCS\nOPTIONS_FILE_SET+=SSL\n",
+        );
+        let tree = defined(&[("DOCS", true), ("SSL", true)]);
+        assert_eq!(
+            diff_port(true, &tree, Some(&edited)),
+            Drift::Changed {
+                new: vec![("SSL".to_string(), true)],
+                removed: vec![],
+            }
+        );
+    }
+
     /// The summary counts each verdict once, and only a clean run exits 0.
     #[test]
     fn the_summary_counts_every_verdict_and_decides_the_exit_status() {
@@ -484,16 +498,23 @@ mod tests {
         )
         .unwrap();
 
-        // Added in reverse order, so the graph holds them that way
+        // Added in reverse order, so the graph holds them that way. The last
+        // is requested by nothing and depended on by nothing: not in the
+        // build, so not checked, whatever its file says.
         let facts = [
             facts("www/nginx", &[("DOCS", true), ("HTTP3", false)]),
             facts("devel/libz", &[]),
             facts("archivers/zstd", &[("LZ4", true)]),
+            facts("x/stranded", &[("GONE", true)]),
         ];
+        // make.conf turns HTTP3 on for every port, so the graph loads it on;
+        // the default reported for it has to stay the maintainer's (off).
+        let mut sys_opts = SystemOptions::default();
+        sys_opts.global_overrides.insert("HTTP3".to_string(), true);
         let graph = DependencyGraph::from_facts(
             &facts,
             &["www/nginx", "devel/libz", "archivers/zstd"],
-            &SystemOptions::default(),
+            &sys_opts,
         );
         assert_eq!(
             graph
@@ -501,8 +522,15 @@ mod tests {
                 .iter()
                 .map(|p| p.origin.as_str())
                 .collect::<Vec<_>>(),
-            ["www/nginx", "devel/libz", "archivers/zstd"],
+            ["www/nginx", "devel/libz", "archivers/zstd", "x/stranded"],
             "the fixture must hold the ports out of order for the sort to be tested"
+        );
+        assert!(!graph.is_live("x/stranded"));
+        assert!(
+            graph
+                .real_options()
+                .any(|o| o.name == "HTTP3" && o.enabled && !o.default_on),
+            "the fixture must load HTTP3 on against a default of off"
         );
 
         let reports = check_graph(&graph, &dir).unwrap();

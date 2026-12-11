@@ -658,7 +658,7 @@ This is a workaround for a real limitation rather than a stylistic choice. Termi
 
 ## Testing
 
-311 tests across five suites: 118 unit tests beside the code they cover, a 116-test integration suite, a 47-test command-line suite, a 15-test poudriere suite, and a 15-test simulated-user suite.
+312 tests across five suites: 119 unit tests beside the code they cover, a 116-test integration suite, a 47-test command-line suite, a 15-test poudriere suite, and a 15-test simulated-user suite.
 
 Between them they cover dependency-entry resolution against `bsd.port.mk`'s own grammar, turning a `make` reply into rows, SQLite caching (memoisation, framework-age invalidation, busy-cache tolerance), graph building, live reachability, mid-session re-evaluation under saved options, implication and conflict handling against SINGLE/RADIO groups, file exporting (including the managed make.conf block round-trip), shared state across repeated ports, group synchronisation, search filtering, key and paste handling driven event by event (scope escalation, focus cycling, sibling navigation, field editing, unsaved-change detection), config-file precedence, and every documented command-line switch.
 
