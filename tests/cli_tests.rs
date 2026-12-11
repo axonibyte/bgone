@@ -842,3 +842,367 @@ fn test_every_long_option_appears_in_the_readme() {
         "these options are in --help but not in the README's option listing: {missing:?}"
     );
 }
+
+// ============================================================================
+// 7. `bgone check` — the configure run without the interface
+// ============================================================================
+//
+// These do invoke the binary with resolvable origins: `check` never enters the
+// TUI, so it is the one path the real binary can be driven down end to end.
+// The tree is a `common::Tree` fixture and `make` is its stub, put first on
+// `PATH` for the child.
+
+use common::{poudriere_etc, poudriere_tree_at, write_options_file, Tree};
+
+/// Runs `bgone <before...> check <after...>` against `tree`, with the stub make
+/// on `PATH`, the fixture's cache and `options_dir` as `-o`.
+fn run_check(tree: &mut Tree, options_dir: &Path, before: &[&str], after: &[&str]) -> Output {
+    let path = tree.path_with_make();
+    let root = tree.root();
+    let db = tree.db_path();
+    let mut args: Vec<&str> = vec![
+        "-p",
+        root.to_str().unwrap(),
+        "-d",
+        db.to_str().unwrap(),
+        "-o",
+        options_dir.to_str().unwrap(),
+    ];
+    args.extend_from_slice(before);
+    args.push("check");
+    args.extend_from_slice(after);
+    Command::new(env!("CARGO_BIN_EXE_bgone"))
+        .args(&args)
+        .env("PATH", path)
+        .output()
+        .expect("failed to execute bgone binary")
+}
+
+/// Every file under `dir`, with its bytes, so a before/after comparison sees
+/// a new file, a deleted one and a changed one alike.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(dir: &Path, into: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, into);
+            } else {
+                into.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A port whose saved file records exactly what the tree defines, whichever
+/// way each option was picked, is not drift: nothing on stdout, exit 0, and
+/// the count on stderr says one port was looked at.
+#[test]
+fn test_check_exits_zero_when_nothing_has_changed() {
+    let mut tree = Tree::new("cli_check_clean");
+    tree.add_option("www/nginx", "HTTP2", true, "", "DEFINE", "");
+    tree.add_option("www/nginx", "DOCS", false, "", "DEFINE", "");
+    let options_dir = tree.root().parent().unwrap().join("options");
+    write_options_file(&options_dir, "www/nginx", &["DOCS"], &["HTTP2"]);
+
+    let out = run_check(&mut tree, &options_dir, &[], &["www/nginx"]);
+
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "");
+    assert!(
+        stderr_of(&out).contains("1 port(s) checked: 0 changed, 0 unconfigured, 0 unreadable"),
+        "said: {}",
+        stderr_of(&out)
+    );
+}
+
+/// Every kind of drift the build set can have, on one run: an option added
+/// and one removed on the requested port, a dependency with options and no
+/// file, and a dependency make cannot read. One line each, origin order,
+/// exactly these bytes, exit 1.
+#[test]
+fn test_check_prints_one_line_per_drifted_port_and_exits_one() {
+    let mut tree = Tree::new("cli_check_drift");
+    tree.add_option("www/nginx", "HTTP2", true, "", "DEFINE", "");
+    tree.add_option("www/nginx", "DOCS", false, "", "DEFINE", "");
+    tree.add_option("www/nginx", "HTTP3", false, "", "DEFINE", "");
+    tree.add_port_dep("www/nginx", "devel/pcre2");
+    tree.add_option("devel/pcre2", "JIT", true, "", "DEFINE", "");
+    tree.add_port_dep("www/nginx", "security/openssl");
+    tree.add_unevaluated_port("security/openssl");
+    // A leaf with nothing to decide and no file: not drift, not a line.
+    tree.add_port_dep("www/nginx", "devel/libz");
+
+    let options_dir = tree.root().parent().unwrap().join("options");
+    // Saved when nginx had HTTP2, DOCS and LEGACY; the tree now has HTTP3
+    // instead of LEGACY.
+    write_options_file(&options_dir, "www/nginx", &["HTTP2"], &["DOCS", "LEGACY"]);
+
+    let out = run_check(&mut tree, &options_dir, &[], &["www/nginx"]);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "devel/pcre2 unconfigured\n\
+         security/openssl unreadable\n\
+         www/nginx new: HTTP3(off) removed: LEGACY\n"
+    );
+    assert!(
+        stderr_of(&out).contains("4 port(s) checked: 1 changed, 1 unconfigured, 1 unreadable"),
+        "said: {}",
+        stderr_of(&out)
+    );
+}
+
+/// The default printed for a new option is the tree's, not a guess: an
+/// option the maintainer turns on prints (on).
+#[test]
+fn test_check_reports_a_new_options_default_from_the_tree() {
+    let mut tree = Tree::new("cli_check_default");
+    tree.add_option("www/nginx", "HTTP2", true, "", "DEFINE", "");
+    tree.add_option("www/nginx", "HTTP3", true, "", "DEFINE", "");
+    let options_dir = tree.root().parent().unwrap().join("options");
+    write_options_file(&options_dir, "www/nginx", &["HTTP2"], &[]);
+
+    let out = run_check(&mut tree, &options_dir, &[], &["www/nginx"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout_of(&out), "www/nginx new: HTTP3(on)\n");
+}
+
+/// Without a tree there is nothing to compare against — a remembered reply is
+/// of some earlier tree — so this is an error, not a clean run, and exit 2
+/// keeps it apart from "something drifted".
+#[test]
+fn test_check_exits_two_when_the_tree_is_missing() {
+    let temp = TempDir::new("cli_check_no_tree");
+    let db = temp.join("cache.db");
+    let missing = temp.join("no-such-tree");
+
+    let out = run(&[
+        "-p",
+        missing.to_str().unwrap(),
+        "-d",
+        db.to_str().unwrap(),
+        "-o",
+        temp.join("options").to_str().unwrap(),
+        "check",
+        "www/nginx",
+    ]);
+
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "");
+    let err = stderr_of(&out);
+    assert!(err.contains("No ports tree at"), "said: {err}");
+    assert!(err.contains("no-such-tree"), "said: {err}");
+}
+
+/// A target that resolves to nothing is an error too, unless --ignore-missing
+/// says to carry on with what did match.
+#[test]
+fn test_check_exits_two_on_an_unresolvable_target_unless_told_to_ignore_it() {
+    let mut tree = Tree::new("cli_check_unresolvable");
+    tree.add_option("www/nginx", "HTTP2", true, "", "DEFINE", "");
+    let options_dir = tree.root().parent().unwrap().join("options");
+    write_options_file(&options_dir, "www/nginx", &["HTTP2"], &[]);
+
+    let out = run_check(&mut tree, &options_dir, &[], &["www/nginx", "www/nope"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "");
+    assert!(
+        stderr_of(&out).contains("www/nope"),
+        "said: {}",
+        stderr_of(&out)
+    );
+
+    let out = run_check(
+        &mut tree,
+        &options_dir,
+        &[],
+        &["--ignore-missing", "www/nginx", "www/nope"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_of(&out));
+}
+
+/// A flavoured target is checked as that build: the closure is the flavour's,
+/// so the dependency only `py312` has is checked and the default flavour's is
+/// not.
+#[test]
+fn test_check_follows_a_flavoured_target_into_its_own_closure() {
+    let mut tree = Tree::new("cli_check_flavour");
+    tree.add_flavours("www/py-foo", &["py311", "py312"]);
+    tree.add_flavour_dep("www/py-foo", "py311", "lang/python311");
+    tree.add_flavour_dep("www/py-foo", "py312", "lang/python312");
+    tree.add_option("lang/python311", "DEBUG", false, "", "DEFINE", "");
+    tree.add_option("lang/python312", "DEBUG", false, "", "DEFINE", "");
+    let options_dir = tree.root().parent().unwrap().join("options");
+
+    let out = run_check(&mut tree, &options_dir, &[], &["www/py-foo@py312"]);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "lang/python312 unconfigured\n");
+}
+
+/// `-f` reads the same list `poudriere bulk -f` does, flavours included, and
+/// its entries are checked alongside any named on the command line.
+#[test]
+fn test_check_reads_targets_from_a_file() {
+    let mut tree = Tree::new("cli_check_file");
+    tree.add_option("www/nginx", "HTTP2", true, "", "DEFINE", "");
+    tree.add_option("mail/postfix", "TLS", true, "", "DEFINE", "");
+    let options_dir = tree.root().parent().unwrap().join("options");
+    write_options_file(&options_dir, "www/nginx", &["HTTP2"], &[]);
+    let list = tree.root().parent().unwrap().join("ports.txt");
+    std::fs::write(&list, "# the build\nwww/nginx, mail/postfix\n").unwrap();
+
+    let out = run_check(
+        &mut tree,
+        &options_dir,
+        &["-f", list.to_str().unwrap()],
+        &[],
+    );
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "mail/postfix unconfigured\n");
+    assert!(
+        stderr_of(&out).contains("2 port(s) checked"),
+        "said: {}",
+        stderr_of(&out)
+    );
+}
+
+/// `--poudriere-ports HEAD` names the tree *and* the options directory, so
+/// the files checked are the ones `poudriere bulk -p HEAD` will read.
+#[test]
+fn test_check_resolves_the_options_dir_from_a_poudriere_tree() {
+    let mut tree = Tree::new("cli_check_poudriere");
+    tree.add_option("www/nginx", "HTTP2", true, "", "DEFINE", "");
+    tree.add_option("www/nginx", "HTTP3", false, "", "DEFINE", "");
+    tree.write_out();
+    let temp = TempDir::new("cli_check_poudriere_etc");
+    let etc = poudriere_etc(&temp, "etc");
+    poudriere_tree_at(&etc, "HEAD", &tree.root());
+    let options_dir = etc.join("poudriere.d").join("HEAD-options");
+    write_options_file(&options_dir, "www/nginx", &["HTTP2"], &[]);
+
+    let path = tree.path_with_make();
+    let db = tree.db_path();
+    let out = Command::new(env!("CARGO_BIN_EXE_bgone"))
+        .args([
+            "-d",
+            db.to_str().unwrap(),
+            "--poudriere-etc",
+            etc.to_str().unwrap(),
+            "--poudriere-ports",
+            "HEAD",
+            "check",
+            "www/nginx",
+        ])
+        .env("PATH", path)
+        .output()
+        .expect("failed to execute bgone binary");
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "www/nginx new: HTTP3(off)\n");
+    assert!(
+        stderr_of(&out).contains("HEAD-options"),
+        "the options directory should be the tree's: {}",
+        stderr_of(&out)
+    );
+}
+
+/// `check` writes nothing: not an options file for the unconfigured port, not
+/// a correction to the drifted one, not a make.conf. The options directory is
+/// byte-identical after a run that found every kind of drift. The cache it may
+/// fill, and does.
+#[test]
+fn test_check_never_writes_to_the_options_dir() {
+    let mut tree = Tree::new("cli_check_readonly");
+    tree.add_option("www/nginx", "HTTP2", true, "", "DEFINE", "");
+    tree.add_option("www/nginx", "HTTP3", false, "", "DEFINE", "");
+    tree.add_port_dep("www/nginx", "devel/pcre2");
+    tree.add_option("devel/pcre2", "JIT", true, "", "DEFINE", "");
+    let options_dir = tree.root().parent().unwrap().join("options");
+    write_options_file(&options_dir, "www/nginx", &["HTTP2"], &["LEGACY"]);
+    let make_conf = tree.root().parent().unwrap().join("make.conf");
+    std::fs::write(&make_conf, "CFLAGS+=-O2\n").unwrap();
+
+    let before = snapshot(&options_dir);
+    let conf_before = std::fs::read(&make_conf).unwrap();
+    let out = run_check(
+        &mut tree,
+        &options_dir,
+        &["-m", make_conf.to_str().unwrap()],
+        &["www/nginx"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "devel/pcre2 unconfigured\nwww/nginx new: HTTP3(off) removed: LEGACY\n"
+    );
+
+    assert_eq!(
+        snapshot(&options_dir),
+        before,
+        "check wrote into the options dir"
+    );
+    assert_eq!(std::fs::read(&make_conf).unwrap(), conf_before);
+    assert!(
+        !options_dir.join("devel_pcre2").exists(),
+        "an unconfigured port must not gain a file"
+    );
+    assert!(tree.db_path().exists(), "the cache should have been filled");
+}
+
+/// The shared switches read the same on either side of the subcommand, as
+/// they do for `index`.
+#[test]
+fn test_check_accepts_the_shared_switches_after_the_subcommand() {
+    let cli = parse(&[
+        "check",
+        "-o",
+        "/tmp/opts",
+        "-m",
+        "/tmp/mc",
+        "-i",
+        "www/nginx",
+    ]);
+    assert_eq!(cli.options_dir, PathBuf::from("/tmp/opts"));
+    assert_eq!(cli.make_conf, Some(PathBuf::from("/tmp/mc")));
+    assert!(cli.ignore_missing);
+    match cli.command {
+        Some(Commands::Check { origins }) => assert_eq!(origins, vec!["www/nginx".to_string()]),
+        _ => panic!("expected the check subcommand"),
+    }
+
+    // Typed after the subcommand still beats the config, as typed before does.
+    let cli = resolve(
+        &["check", "-o", "/typed", "www/nginx"],
+        "options_dir = \"/from-config\"\nignore_missing = true\n",
+    );
+    assert_eq!(cli.options_dir, PathBuf::from("/typed"));
+    assert!(
+        cli.ignore_missing,
+        "the config should still fill what was not typed"
+    );
+}
+
+#[test]
+fn test_check_help_documents_the_output_and_exit_codes() {
+    let out = run(&["check", "--help"]);
+    assert!(out.status.success());
+    let help = stdout_of(&out);
+    assert!(help.contains("new:"), "{help}");
+    assert!(help.contains("unconfigured"), "{help}");
+    assert!(help.contains("unreadable"), "{help}");
+    assert!(
+        help.contains("Exits 0 when nothing was printed, 1 when anything was, 2 on an error"),
+        "{help}"
+    );
+}

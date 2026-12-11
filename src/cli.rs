@@ -173,11 +173,11 @@ pub struct Cli {
     pub osrel: Option<String>,
 
     /// Directory to output FreeBSD option files
-    #[arg(short, long, default_value = "/var/db/ports")]
+    #[arg(short, long, default_value = "/var/db/ports", global = true)]
     pub options_dir: PathBuf,
 
     /// Optional path to export/read a global make.conf snippet
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     pub make_conf: Option<PathBuf>,
 
     /// Perform a dry-run without writing files to disk
@@ -189,7 +189,7 @@ pub struct Cli {
     pub force_reset: bool,
 
     /// Warn instead of bailing out on missing/unmatched ports (unless 0 total ports match)
-    #[arg(short = 'i', long)]
+    #[arg(short = 'i', long, global = true)]
     pub ignore_missing: bool,
 
     /// Read target port origins/patterns from a file (space, tab, newline, or comma-delimited).
@@ -273,6 +273,35 @@ pub enum Commands {
         ///
         /// Positional arguments cannot be global in clap, so this exists to let
         /// `bgone index www/nginx` read the way it looks like it should.
+        #[arg(value_name = "ORIGIN")]
+        origins: Vec<String>,
+    },
+
+    /// Report ports whose options no longer match their saved options file
+    ///
+    /// The configure run without the interface: the same targets, the same
+    /// resolution as the jail, the same closure — and then one line per port
+    /// whose saved file is out of step with what the tree defines now. Run it
+    /// before a `poudriere bulk`: a port listed here is one `bulk` would stop
+    /// and ask about. It decides nothing and writes nothing.
+    ///
+    /// One line per port, origin first, in origin order:
+    ///
+    ///   www/nginx new: HTTP3(off) removed: HTTP2_LEGACY
+    ///   www/nginx unconfigured
+    ///   www/nginx unreadable
+    ///
+    /// `new:` names options the tree defines that the saved file lacks, each
+    /// with the maintainer's default; `removed:` names options the file still
+    /// records that the tree no longer defines; `unconfigured` is a port with
+    /// options and no file; `unreadable` is a port make could not evaluate.
+    /// A port with no drift prints nothing. A closing count goes to stderr.
+    ///
+    /// Exits 0 when nothing was printed, 1 when anything was, 2 on an error.
+    #[command(verbatim_doc_comment)]
+    Check {
+        /// Ports to check. Defaults to the same targets a configure run would
+        /// take, from `-f` and from origins given before the subcommand.
         #[arg(value_name = "ORIGIN")]
         origins: Vec<String>,
     },
@@ -445,7 +474,7 @@ impl Cli {
         // Tier 1 is "was it typed", which for a top-level argument is answered
         // by the top-level matches and for a subcommand argument by the
         // subcommand's own — the top-level matches has no id for those at all.
-        let sub = matches.subcommand_matches("index");
+        let sub = matches.subcommand().map(|(_, m)| m);
 
         // Every one of these is global, so a value typed on the command line is
         // in the top-level matches wherever it appeared — `bgone index -p …` and
@@ -523,19 +552,24 @@ impl Cli {
     /// Only the settings poudriere never derives reach here; the rest are
     /// resolved by [`Cli::resolve`] before this runs, and are not touched again.
     fn apply_config(&mut self, matches: &ArgMatches, config: &Config) {
+        // A global argument typed after the subcommand is recorded against the
+        // subcommand's matches, so both have to be asked — as `resolve` does.
+        let sub = matches.subcommand().map(|(_, m)| m);
+        let typed = |id: &str| was_passed(matches, id) || sub.is_some_and(|m| was_passed(m, id));
+
         // Each argument resolves on its own, so a config supplying `file` and a
         // command line supplying origins leaves both in play — `collect_targets`
         // merges them afterwards exactly as it always has.
         macro_rules! fill {
             ($field:ident, $id:literal) => {
-                if !was_passed(matches, $id) {
+                if !typed($id) {
                     if let Some(value) = config.$field.clone() {
                         self.$field = value;
                     }
                 }
             };
             (opt $field:ident, $id:literal) => {
-                if !was_passed(matches, $id) {
+                if !typed($id) {
                     if let Some(value) = config.$field.clone() {
                         self.$field = Some(value);
                     }

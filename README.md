@@ -277,6 +277,67 @@ www/py-*
 
 By default an origin or pattern that matches nothing aborts the run. Pass `-i` to downgrade those to warnings and continue with whatever did match; if *nothing* matches, `bgone` still exits with an error.
 
+### check
+
+`bgone check` is the configure run without the interface. It takes the same
+targets and the same resolution settings, resolves the same closure as the
+jail would, and then, instead of a list to pick from, prints one line per port
+whose saved options file no longer matches what the tree defines now. It
+decides nothing and writes nothing (it may fill the cache, as `index` does).
+
+```bash
+bgone --poudriere-jail freebsd_14-4x64 --poudriere-ports HEAD -f my-ports.txt check
+```
+
+Its use is the morning before a rolling build. A port whose option set changed
+since you last saved is a port `poudriere bulk` will stop and ask about, or
+build with a default nobody chose; `check` names them while there is still
+time to open the TUI and answer. In a script:
+
+```bash
+bgone --poudriere-ports HEAD -f port-list check || { echo "options drifted; not building"; exit 1; }
+poudriere bulk -j freebsd_14-4x64 -p HEAD -f port-list
+```
+
+One line per port, origin first, space-separated, in origin order, no color:
+
+```text
+devel/pcre2 unconfigured
+security/openssl unreadable
+www/nginx new: HTTP3(off) removed: HTTP2_LEGACY
+```
+
+| Verdict | Meaning |
+| --- | --- |
+| `new: NAME(on) NAME(off) ...` | Options the tree defines that the saved `_FILE_COMPLETE_OPTIONS_LIST` lacks. The state in parentheses is the maintainer's default — what `bulk` takes if nobody answers. |
+| `removed: NAME ...` | Options the saved list still records that the tree no longer defines. A rename is one of each, on one line. |
+| `unconfigured` | The port defines options and has no saved file at all. A port with no options and no file is not drift and prints nothing. |
+| `unreadable` | `make` could not evaluate the port, so its options are unknown. Drift-unknown is not "no drift". |
+| `unparseable` | There is a saved file, but it names no option at all, so it records nothing to compare against. |
+
+A port with no drift prints nothing. A closing count goes to stderr, so stdout
+carries only the lines a script will read:
+
+```text
+[*] 4 port(s) checked: 1 changed, 1 unconfigured, 1 unreadable, 0 unparseable
+```
+
+Exit status: **0** when nothing was printed, **1** when anything was, **2** on
+an error — no ports tree to read (the memo alone cannot say what the tree
+defines *now*), an options directory that exists but cannot be read, or a
+target that matches nothing without `--ignore-missing`.
+
+The comparison is against the `_FILE_COMPLETE_OPTIONS_LIST` header that `make
+config`, `poudriere options` and `bgone` all write. A file without that header
+is compared on the names it sets or unsets, which is what `bsd.options.mk`
+itself subtracts from `COMPLETE_OPTIONS_LIST` to decide what is new.
+
+Resolution matters here as everywhere: options depend on the architecture and
+OS version, so `check` resolves exactly as the configured jail would — the
+same `--poudriere-jail`, `--jail-arch`, `--osversion` arguments as a configure
+run — and a difference that is only a resolution setting is not reported as
+drift.
+
 ### Command-Line Options
 
 ```text
@@ -284,6 +345,7 @@ Usage: bgone [OPTIONS] [ORIGIN]... [COMMAND]
 
 Commands:
   index  Fill the cache ahead of time, so a later session starts warm
+  check  Report ports whose options no longer match their saved options file
   help   Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -313,15 +375,19 @@ Options:
 
 ```
 
-Everything above is global, so it applies to `bgone index` as well and may be
-given on either side of it. The subcommand adds only two switches of its own:
+Everything above is global, so it applies to `bgone index` and `bgone check`
+as well and may be given on either side of them — except `-f/--file`, `-n` and
+`-r`, which go before the subcommand (`index` has a `-f` of its own). The
+subcommands add only `index`'s two switches:
 
 ```text
-Usage: bgone index [OPTIONS]
+Usage: bgone index [OPTIONS] [ORIGIN]...
 
 Options:
   -f, --force               Empty the cache before preheating
   -a, --all                 Preheat every port in the tree (~35,000 evaluations)
+
+Usage: bgone check [OPTIONS] [ORIGIN]...
 
 ```
 
@@ -592,7 +658,7 @@ This is a workaround for a real limitation rather than a stylistic choice. Termi
 
 ## Testing
 
-280 tests across five suites: unit tests beside the code they cover, an integration suite, a command-line suite, a poudriere suite, and a simulated-user suite.
+311 tests across five suites: 118 unit tests beside the code they cover, a 116-test integration suite, a 47-test command-line suite, a 15-test poudriere suite, and a 15-test simulated-user suite.
 
 Between them they cover dependency-entry resolution against `bsd.port.mk`'s own grammar, turning a `make` reply into rows, SQLite caching (memoisation, framework-age invalidation, busy-cache tolerance), graph building, live reachability, mid-session re-evaluation under saved options, implication and conflict handling against SINGLE/RADIO groups, file exporting (including the managed make.conf block round-trip), shared state across repeated ports, group synchronisation, search filtering, key and paste handling driven event by event (scope escalation, focus cycling, sibling navigation, field editing, unsaved-change detection), config-file precedence, and every documented command-line switch.
 
@@ -609,6 +675,11 @@ The suites above validate the resolver against a stub `make` that re-implements 
 BGONE_PORTS_TREE=/usr/ports cargo test --test freebsd_tree_tests
 
 ```
+
+The assertions behind `bgone check` are mutation-checked: `tests/mutations/run.sh`
+applies each named mutant of the check code in a scratch worktree and requires
+the test that guards it to fail. The mutant list and the kill table are in
+`tests/mutations/README.md`.
 
 ### Simulated users
 

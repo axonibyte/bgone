@@ -1,13 +1,15 @@
 // The modules live in the library crate; the binary is a thin front end over
 // it. Declaring them here as well would compile everything twice and report
 // anything only the tests use as dead code.
-use bgone::{cli, db, exporter, graph, oracle, reader, resolve, ui};
+use bgone::{check, cli, db, exporter, graph, oracle, reader, resolve, ui};
 
 use anyhow::Result;
 use clap::CommandFactory;
 use cli::{Cli, Commands};
 use oracle::{Options, Oracle};
 use rusqlite::Connection;
+use std::io::Write;
+use std::process::ExitCode;
 use std::time::Instant;
 
 /// How the ports tree will be read: where it is, and what to resolve it as.
@@ -253,7 +255,55 @@ fn configure(cli: &Cli, config: Option<&bgone::config::Config>, oracle: &Oracle)
     Ok(())
 }
 
-fn main() -> Result<()> {
+/// `bgone check`: the configure run without the interface, reporting every
+/// port in the build whose saved options file no longer matches what the tree
+/// defines. Prints the lines, says how many on stderr, and returns the exit
+/// status they call for. Writes nothing.
+///
+/// An error — no tree, an unreadable options directory, a target that does
+/// not resolve — is the caller's to report, and exits 2: 1 already means
+/// "something drifted", and a build script has to be able to tell the two
+/// apart.
+fn check(cli: &Cli, oracle: &Oracle, origins: &[String]) -> Result<ExitCode> {
+    let mut targets = cli.collect_targets()?;
+    targets.extend(origins.iter().cloned());
+    if targets.is_empty() {
+        anyhow::bail!("Nothing to check. Name some ports, or use -f.");
+    }
+
+    // The question is what the tree defines *now*, so the memo alone cannot
+    // answer it: a remembered reply is of some earlier tree.
+    if !oracle.tree_readable() {
+        anyhow::bail!(
+            "No ports tree at {}. Point --ports-dir or --poudriere-ports at a readable tree.",
+            oracle.ports_dir().display()
+        );
+    }
+
+    // Said on stderr, so stdout carries only the lines a script will read.
+    eprintln!(
+        "[*] Checking {} against {} (resolved as {})",
+        cli.options_dir.display(),
+        oracle.ports_dir().display(),
+        oracle.target()
+    );
+
+    let sys_opts = reader::SystemOptions::load(&cli.options_dir, cli.make_conf.as_deref())?;
+    let graph = graph::DependencyGraph::resolve(oracle, &targets, &sys_opts, cli.ignore_missing)?;
+    let reports = check::check_graph(&graph, &cli.options_dir)?;
+
+    let mut out = std::io::stdout().lock();
+    for line in reports.iter().filter_map(check::PortDrift::line) {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()?;
+
+    let summary = check::Summary::of(&reports);
+    eprintln!("[*] {summary}");
+    Ok(ExitCode::from(summary.exit_code()))
+}
+
+fn main() -> Result<ExitCode> {
     let (cli, config) = cli::parse_with_config()?;
     let conn = Connection::open(&cli.db_path)?;
 
@@ -265,7 +315,15 @@ fn main() -> Result<()> {
     let oracle = Oracle::new(make_env(&cli), cli.db_path.clone());
 
     match &cli.command {
-        Some(Commands::Index { all, origins, .. }) => preheat(&cli, &oracle, *all, origins),
-        None => configure(&cli, config.as_ref(), &oracle),
+        Some(Commands::Index { all, origins, .. }) => preheat(&cli, &oracle, *all, origins)?,
+        Some(Commands::Check { origins }) => match check(&cli, &oracle, origins) {
+            Ok(code) => return Ok(code),
+            Err(e) => {
+                eprintln!("[!] Error: {e}");
+                return Ok(ExitCode::from(2));
+            }
+        },
+        None => configure(&cli, config.as_ref(), &oracle)?,
     }
+    Ok(ExitCode::SUCCESS)
 }
