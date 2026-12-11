@@ -178,6 +178,9 @@ pub struct OptionNode {
     pub enabled: bool,
     /// State this option had when the list was loaded, used to detect unsaved edits.
     pub initial_enabled: bool,
+    /// The maintainer's default, from the evaluation as the port ships. What
+    /// `check` reports for an option no saved file has heard of yet.
+    pub default_on: bool,
     pub group_type: String,
     pub group_name: String,
     pub is_expanded: bool,
@@ -895,6 +898,7 @@ impl DependencyGraph {
                     description: opt.description,
                     enabled: initial_enabled,
                     initial_enabled,
+                    default_on: opt.default_on,
                     group_type: opt.group_type,
                     group_name: opt.group_name,
                     is_expanded: false,
@@ -1211,6 +1215,7 @@ impl DependencyGraph {
                 description: opt.description,
                 enabled,
                 initial_enabled: enabled,
+                default_on: opt.default_on,
                 group_type: opt.group_type,
                 group_name: opt.group_name,
                 is_expanded: false,

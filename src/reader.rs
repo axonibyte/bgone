@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -26,6 +26,104 @@ fn assignment_values(rest: &str) -> Option<&str> {
         return None;
     }
     Some(trimmed.trim_start_matches(['=', '+', ':', '?', ' ', '\t']))
+}
+
+/// One port's saved options file, as `make config`, `poudriere options` and
+/// bgone's exporter write it.
+///
+/// `_FILE_COMPLETE_OPTIONS_LIST` is what the port defined when the file was
+/// written; `OPTIONS_FILE_SET`/`OPTIONS_FILE_UNSET` are what the user picked.
+/// Kept apart because they answer different questions: the states are what a
+/// session loads, the list is what `check` compares the tree against.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OptionsFile {
+    /// The `_FILE_COMPLETE_OPTIONS_LIST` header, when the file carries one.
+    /// Files written by hand or by bgone before it emitted the framework's
+    /// format have none.
+    pub complete_list: Option<Vec<String>>,
+    /// Option name -> enabled, from the SET/UNSET lines and the legacy
+    /// `WITH_`/`WITHOUT_` forms. Ordered so a diff over it is stable.
+    pub states: BTreeMap<String, bool>,
+}
+
+impl OptionsFile {
+    /// Parses the contents of one options file. Lenient the way make is: a
+    /// line that is none of the known assignments is ignored.
+    pub fn parse(content: &str) -> Self {
+        let mut file = OptionsFile::default();
+        for line in content.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if let Some(list) = line
+                .strip_prefix("_FILE_COMPLETE_OPTIONS_LIST")
+                .and_then(assignment_values)
+            {
+                file.complete_list = Some(list.split_whitespace().map(String::from).collect());
+            // The format `make config` and poudriere write. Values are
+            // one-per-line in practice, but `OPTIONS_FILE_SET+= FOO BAR` is
+            // equally valid make, so split on whitespace.
+            } else if let Some(clean) = line
+                .strip_prefix("OPTIONS_FILE_SET")
+                .and_then(assignment_values)
+            {
+                for opt in clean.split_whitespace() {
+                    file.states.insert(opt.to_string(), true);
+                }
+            } else if let Some(clean) = line
+                .strip_prefix("OPTIONS_FILE_UNSET")
+                .and_then(assignment_values)
+            {
+                for opt in clean.split_whitespace() {
+                    file.states.insert(opt.to_string(), false);
+                }
+            // Files written by bgone before it emitted the format above. The
+            // ports framework never honoured these, but they still record what
+            // the user picked.
+            } else if let Some(opt) = line
+                .strip_prefix("WITH_")
+                .and_then(|s| s.strip_suffix("=true"))
+            {
+                file.states.insert(opt.trim().to_string(), true);
+            } else if let Some(opt) = line
+                .strip_prefix("WITHOUT_")
+                .and_then(|s| s.strip_suffix("=true"))
+            {
+                file.states.insert(opt.trim().to_string(), false);
+            }
+        }
+        file
+    }
+
+    /// Reads the options file for `origin` under `options_dir`, at the path
+    /// the framework uses: `<options_dir>/<category>_<port>/options`. `None`
+    /// when there is no such file; an error when there is one that cannot be
+    /// read.
+    pub fn read(options_dir: &Path, origin: &str) -> Result<Option<Self>> {
+        let path = options_dir
+            .join(origin.replacen('/', "_", 1))
+            .join("options");
+        Ok(read_or_absent(&path)?.map(|content| Self::parse(&content)))
+    }
+
+    /// True when the file names no option at all — nothing to compare, and
+    /// nothing a session could load. An empty `_FILE_COMPLETE_OPTIONS_LIST=`
+    /// is not this: it records that the port defined nothing.
+    pub fn records_nothing(&self) -> bool {
+        self.complete_list.is_none() && self.states.is_empty()
+    }
+
+    /// The options the file records the port as defining: the complete list
+    /// when it carries one, else the names it sets or unsets — which is the
+    /// set `bsd.options.mk` subtracts from `COMPLETE_OPTIONS_LIST` to decide
+    /// what is new, and so the right fallback for a file without the header.
+    pub fn recorded_options(&self) -> BTreeSet<String> {
+        match &self.complete_list {
+            Some(list) => list.iter().cloned().collect(),
+            None => self.states.keys().cloned().collect(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -107,46 +205,11 @@ impl SystemOptions {
 
                 let opts_file = path.join("options");
                 if let Some(content) = read_or_absent(&opts_file)? {
-                    let mut map = HashMap::new();
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if line.starts_with('#') || line.is_empty() {
-                            continue;
-                        }
-                        // The format `make config` and poudriere write. Values
-                        // are one-per-line in practice, but `OPTIONS_FILE_SET+=
-                        // FOO BAR` is equally valid make, so split on whitespace.
-                        if let Some(clean) = line
-                            .strip_prefix("OPTIONS_FILE_SET")
-                            .and_then(assignment_values)
-                        {
-                            for opt in clean.split_whitespace() {
-                                map.insert(opt.to_string(), true);
-                            }
-                        } else if let Some(clean) = line
-                            .strip_prefix("OPTIONS_FILE_UNSET")
-                            .and_then(assignment_values)
-                        {
-                            for opt in clean.split_whitespace() {
-                                map.insert(opt.to_string(), false);
-                            }
-                        // Files written by bgone before it emitted the format
-                        // above. The ports framework never honoured these, but
-                        // they still record what the user picked.
-                        } else if let Some(opt) = line
-                            .strip_prefix("WITH_")
-                            .and_then(|s| s.strip_suffix("=true"))
-                        {
-                            map.insert(opt.trim().to_string(), true);
-                        } else if let Some(opt) = line
-                            .strip_prefix("WITHOUT_")
-                            .and_then(|s| s.strip_suffix("=true"))
-                        {
-                            map.insert(opt.trim().to_string(), false);
-                        }
-                    }
-                    if !map.is_empty() {
-                        sys_opts.port_overrides.insert(origin, map);
+                    let parsed = OptionsFile::parse(&content);
+                    if !parsed.states.is_empty() {
+                        sys_opts
+                            .port_overrides
+                            .insert(origin, parsed.states.into_iter().collect());
                     }
                 }
             }
@@ -166,5 +229,69 @@ impl SystemOptions {
             return state;
         }
         default_state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The header and the two lists are read apart, in either assignment
+    /// spelling, with several names to a line; an empty header is an empty
+    /// list and not a missing one.
+    #[test]
+    fn an_options_file_parses_into_its_header_and_its_states() {
+        let file = OptionsFile::parse(
+            "# Options for nginx-1.24.0\n\
+             _OPTIONS_READ=nginx-1.24.0\n\
+             _FILE_COMPLETE_OPTIONS_LIST=DOCS HTTP2 SSL\n\
+             OPTIONS_FILE_SET+=HTTP2\n\
+             OPTIONS_FILE_SET+= DOCS SSL\n\
+             OPTIONS_FILE_UNSET+=DOCS\n",
+        );
+        assert_eq!(
+            file.complete_list.as_deref(),
+            Some(&["DOCS".to_string(), "HTTP2".to_string(), "SSL".to_string()][..])
+        );
+        assert_eq!(
+            file.states
+                .iter()
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect::<Vec<_>>(),
+            [("DOCS", false), ("HTTP2", true), ("SSL", true)]
+        );
+        assert!(!file.records_nothing());
+        assert_eq!(
+            file.recorded_options().into_iter().collect::<Vec<_>>(),
+            ["DOCS", "HTTP2", "SSL"]
+        );
+
+        let empty = OptionsFile::parse("_FILE_COMPLETE_OPTIONS_LIST=\n");
+        assert_eq!(empty.complete_list, Some(vec![]));
+        assert!(!empty.records_nothing());
+        assert!(empty.recorded_options().is_empty());
+
+        let nothing = OptionsFile::parse("# nothing here\n_OPTIONS_READ=x-1.0\n");
+        assert!(nothing.records_nothing());
+    }
+
+    /// A file is looked for where the framework keeps it, and its absence is
+    /// `None` rather than an error.
+    #[test]
+    fn an_options_file_is_read_from_the_frameworks_path() {
+        let dir = std::env::temp_dir().join(format!("bgone_reader_read_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("www_nginx")).unwrap();
+        fs::write(
+            dir.join("www_nginx").join("options"),
+            "_FILE_COMPLETE_OPTIONS_LIST=DOCS\nOPTIONS_FILE_UNSET+=DOCS\n",
+        )
+        .unwrap();
+
+        let file = OptionsFile::read(&dir, "www/nginx").unwrap().unwrap();
+        assert_eq!(file.complete_list, Some(vec!["DOCS".to_string()]));
+        assert!(OptionsFile::read(&dir, "www/apache24").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
