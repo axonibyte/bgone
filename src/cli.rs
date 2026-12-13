@@ -305,6 +305,43 @@ pub enum Commands {
         #[arg(value_name = "ORIGIN")]
         origins: Vec<String>,
     },
+
+    /// Remove, from each saved options file, the options the port no longer defines
+    ///
+    /// The half of `check`'s verdict that has no decision in it. `check` prints
+    /// `new:` and `removed:`; this acts on `removed:` and refuses to touch
+    /// `new:`.
+    ///
+    /// An option in `removed:` is one the tree has dropped, so there is nothing
+    /// left for the saved value to be about. The ports framework already
+    /// ignores the stale line, so the build is unaffected either way — what
+    /// pruning fixes is a report that otherwise never clears, which matters
+    /// when the report is read by a nightly build nobody is sitting at.
+    ///
+    /// An option in `new:` is a real decision and is LEFT ALONE. Writing the
+    /// maintainer's default into the file would freeze today's default: a port
+    /// whose default later changed would silently keep the old value because
+    /// bgone had recorded it. Those ports are named and the run exits 1.
+    ///
+    /// Every line not being removed survives byte for byte, in its original
+    /// order, header and comments included. `_OPTIONS_READ` is never rewritten.
+    ///
+    ///   ftp/curl pruned: NTLM
+    ///   www/nginx would prune: LEGACY left new: HTTP3
+    ///
+    /// Exits 0 when nothing is left to answer, 1 when a port carries a new
+    /// option or when `-n` found work, 2 on an error.
+    #[command(verbatim_doc_comment)]
+    Prune {
+        /// Report what would be removed and write nothing
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Ports to prune. Defaults to the same targets a configure run would
+        /// take, from `-f` and from origins given before the subcommand.
+        #[arg(value_name = "ORIGIN")]
+        origins: Vec<String>,
+    },
 }
 
 /// Parses the command line, then lets a `--config` file fill in anything that

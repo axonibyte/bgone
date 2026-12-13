@@ -338,6 +338,50 @@ same `--poudriere-jail`, `--jail-arch`, `--osversion` arguments as a configure
 run — and a difference that is only a resolution setting is not reported as
 drift.
 
+### prune
+
+`check` reports two kinds of drift and only one of them has a decision in it.
+
+* `new:` — the tree defines an option the saved file lacks. **A real decision.**
+* `removed:` — the file records an option the tree no longer defines. **Not a
+  decision at all:** there is no option left for a value to be about.
+
+`bgone prune` acts on the second kind and refuses the first.
+
+```sh
+bgone --poudriere-ports HEAD -f port-list prune
+```
+
+```text
+ftp/curl pruned: NTLM
+www/nginx pruned: LEGACY left new: HTTP3
+```
+
+It removes the stale name from `_FILE_COMPLETE_OPTIONS_LIST` and drops its
+`OPTIONS_FILE_SET+=` or `OPTIONS_FILE_UNSET+=` line. **Every other byte of the
+file survives** — original order, comments, spacing, assignment operator, and
+the `_OPTIONS_READ` header. The rewrite is a line filter, not a regeneration,
+so a file bgone did not write is not quietly reformatted.
+
+`-n` reports and writes nothing, which is what lets it run in the same
+pre-flight that already reports drift.
+
+**It never answers a new option.** Writing the maintainer's default into the
+file would freeze today's default: a port whose default later changed would
+silently keep the old value, because bgone had recorded it. Those ports are
+named with `left new:` and the run exits 1, so a caller cannot read the result
+as finished.
+
+Why it exists: `check` is read by things that have no terminal. A nightly
+build that reports drift and cannot act on any of it reports the same four
+ports every morning, and the only executable answer was to hand-edit files
+whose first line says bgone generated them.
+
+Exit status: **0** when nothing is left to answer, **1** when a port carries a
+new option or when `-n` found work, **2** on an error. An unconfigured,
+unreadable or unparseable port has nothing to remove and is left alone — prune
+is not the command that configures a port.
+
 ### Command-Line Options
 
 ```text
@@ -346,6 +390,7 @@ Usage: bgone [OPTIONS] [ORIGIN]... [COMMAND]
 Commands:
   index  Fill the cache ahead of time, so a later session starts warm
   check  Report ports whose options no longer match their saved options file
+  prune  Remove, from each saved options file, the options the port no longer defines
   help   Print this message or the help of the given subcommand(s)
 
 Arguments:

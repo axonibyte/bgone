@@ -6,6 +6,7 @@ pub mod exporter;
 pub mod graph;
 pub mod oracle;
 pub mod poudriere;
+pub mod prune;
 pub mod reader;
 pub mod resolve;
 pub mod ui;

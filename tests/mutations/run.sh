@@ -179,6 +179,41 @@ mutant lines-to-stderr src/main.rs \
     's#writeln!(out, "{line}")?;#eprintln!("{line}");#' \
     --test cli_tests test_check_prints_one_line_per_drifted_port_and_exits_one
 
+# -- prune (src/prune.rs, src/main.rs) ---------------------------------------
+# Each of these is a way the command could quietly do the wrong thing to a
+# user's file, which is the only kind of bug that matters in a writer.
+# The "never writes a new option" half is guaranteed by construction --
+# prune_content only ever deletes -- and asserted by the snapshot comparison.
+# What a mutant can reach is whether the new option is REPORTED, which is the
+# difference between a run that left work and a run that looks finished.
+mutant prune-hides-the-new-option src/prune.rs \
+    's#new.into_iter().map(|(n, _)| n).collect::<Vec<_>>()#Vec::new()#' \
+    --test cli_tests test_prune_never_answers_a_new_option
+mutant prune-keeps-the-stale-line src/prune.rs \
+    's|if stale.contains(name) {|if false {|' \
+    --test cli_tests test_prune_removes_only_the_option_the_tree_dropped
+mutant prune-ignores-the-complete-list src/prune.rs \
+    's#} else if let Some((prefix, names, suffix)) = complete_list_parts(line) {#} else if let Some((prefix, names, suffix)) = None::<(\&str, \&str, \&str)> {#' \
+    --test cli_tests test_prune_removes_only_the_option_the_tree_dropped
+mutant prune-dry-run-writes src/prune.rs \
+    's#if !dry \&\& result.content != before {#if result.content != before {#' \
+    --test cli_tests test_prune_dry_run_writes_nothing_and_exits_one
+mutant prune-touches-unconfigured src/prune.rs \
+    's#if stale.is_empty() {#if false {#' \
+    --test cli_tests test_prune_leaves_an_unconfigured_port_alone
+mutant prune-invents-a-newline src/prune.rs \
+    's#if ends_with_newline \&\& !out.is_empty() {#if !out.is_empty() {#' \
+    --lib prune::tests::a_missing_trailing_newline_is_not_invented
+mutant prune-rewrites-a-comment src/prune.rs \
+    's|if line\[..at\].trim_start().starts_with|if false \&\& line[..at].trim_start().starts_with|' \
+    --lib prune::tests::a_commented_list_is_not_rewritten
+mutant prune-matches-a-similar-variable src/prune.rs \
+    's#if !rest\[..eq\].chars().all(|c| c.is_whitespace() || c == .+.) {#if false {#' \
+    --lib prune::tests::a_similarly_named_variable_is_not_the_list
+mutant prune-exit-zero-with-new src/prune.rs \
+    's#if self.left_new > 0 || (self.dry \&\& self.pruned > 0) {#if false {#' \
+    --test cli_tests test_prune_never_answers_a_new_option
+
 echo "== summary"
 total=$((killed + survived + nocompile + notapplied + notrun))
 echo "$total mutants: $killed killed, $survived survived, $nocompile did not compile, $notapplied not applied, $notrun not run"
