@@ -1,7 +1,7 @@
 // The modules live in the library crate; the binary is a thin front end over
 // it. Declaring them here as well would compile everything twice and report
 // anything only the tests use as dead code.
-use bgone::{check, cli, db, exporter, graph, oracle, reader, resolve, ui};
+use bgone::{check, cli, db, exporter, graph, oracle, prune, reader, resolve, ui};
 
 use anyhow::Result;
 use clap::CommandFactory;
@@ -303,6 +303,52 @@ fn check(cli: &Cli, oracle: &Oracle, origins: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::from(summary.exit_code()))
 }
 
+/// `prune`: the same targets and the same resolution as `check`, then the
+/// removed half of its verdict applied to the files.
+fn prune(cli: &Cli, oracle: &Oracle, origins: &[String], dry: bool) -> Result<ExitCode> {
+    let mut targets = cli.collect_targets()?;
+    targets.extend(origins.iter().cloned());
+    if targets.is_empty() {
+        anyhow::bail!("Nothing to prune. Name some ports, or use -f.");
+    }
+
+    // What the tree defines NOW is the whole question, so a remembered reply
+    // from an earlier tree cannot answer it -- the same reason `check` insists.
+    if !oracle.tree_readable() {
+        anyhow::bail!(
+            "No ports tree at {}. Point --ports-dir or --poudriere-ports at a readable tree.",
+            oracle.ports_dir().display()
+        );
+    }
+
+    eprintln!(
+        "[*] {} {} against {} (resolved as {})",
+        if dry { "Would prune" } else { "Pruning" },
+        cli.options_dir.display(),
+        oracle.ports_dir().display(),
+        oracle.target()
+    );
+
+    let sys_opts = reader::SystemOptions::load(&cli.options_dir, cli.make_conf.as_deref())?;
+    let graph = graph::DependencyGraph::resolve(oracle, &targets, &sys_opts, cli.ignore_missing)?;
+    let live = graph
+        .ports
+        .iter()
+        .filter(|p| graph.is_live(&p.origin))
+        .count();
+    let reports = prune::prune_graph(&graph, &cli.options_dir, dry)?;
+
+    let mut out = std::io::stdout().lock();
+    for line in reports.iter().filter_map(prune::PortPrune::line) {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()?;
+
+    let summary = prune::Summary::of(&reports, live, dry);
+    eprintln!("[*] {summary}");
+    Ok(ExitCode::from(summary.exit_code()))
+}
+
 fn main() -> Result<ExitCode> {
     let (cli, config) = cli::parse_with_config()?;
     let conn = Connection::open(&cli.db_path)?;
@@ -323,6 +369,15 @@ fn main() -> Result<ExitCode> {
                 return Ok(ExitCode::from(2));
             }
         },
+        Some(Commands::Prune { dry_run, origins }) => {
+            match prune(&cli, &oracle, origins, *dry_run) {
+                Ok(code) => return Ok(code),
+                Err(e) => {
+                    eprintln!("[!] Error: {e}");
+                    return Ok(ExitCode::from(2));
+                }
+            }
+        }
         None => configure(&cli, config.as_ref(), &oracle)?,
     }
     Ok(ExitCode::SUCCESS)
